@@ -296,6 +296,7 @@ class TestComputeDataMetrics(unittest.TestCase):
         """Set up common test data."""
         # Create a mock DataProto object
         self.batch = MagicMock()
+        self.batch.non_tensor_batch = {}
         self.batch.batch = {
             "token_level_scores": torch.tensor([[1.0, 2.0], [3.0, 4.0]]),
             "token_level_rewards": torch.tensor([[0.5, 1.0], [1.5, 2.0]]),
@@ -348,6 +349,65 @@ class TestComputeDataMetrics(unittest.TestCase):
         self.assertIn("critic/score/mean", metrics)
         self.assertIn("critic/rewards/mean", metrics)
         self.assertIn("response_length/mean", metrics)
+
+    def test_compute_data_metrics_excludes_fully_masked_padding_rows(self):
+        """Fully masked padding rows should not affect sequence-level metrics."""
+        self.batch.batch = {
+            key: torch.cat(
+                [value, torch.zeros_like(value[:1])],
+                dim=0,
+            )
+            for key, value in self.batch.batch.items()
+        }
+        self.batch.batch["attention_mask"][-1] = torch.tensor([1, 1, 1, 1])
+        self.batch.batch["response_mask"][-1] = torch.tensor([0, 0])
+
+        metrics = compute_data_metrics(self.batch, use_critic=True)
+
+        self.assertAlmostEqual(metrics["critic/score/mean"], 5.0)
+        self.assertAlmostEqual(metrics["critic/score/min"], 3.0)
+        self.assertAlmostEqual(metrics["critic/rewards/mean"], 2.5)
+        self.assertAlmostEqual(metrics["critic/rewards/min"], 1.5)
+
+    def test_compute_data_metrics_uses_trajectory_level_score_for_multi_output_rows(self):
+        self.batch.batch = {
+            "token_level_scores": torch.tensor([[0.2, 0.0], [0.2, 0.0], [0.8, 0.0], [0.0, 0.0]]),
+            "token_level_rewards": torch.tensor([[0.1, 0.0], [0.3, 0.0], [0.9, 0.0], [0.0, 0.0]]),
+            "advantages": torch.ones((4, 2)),
+            "returns": torch.ones((4, 2)),
+            "prompts": torch.zeros((4, 2)),
+            "responses": torch.zeros((4, 2)),
+            "attention_mask": torch.tensor(
+                [
+                    [1, 1, 1, 1],
+                    [1, 1, 1, 1],
+                    [1, 1, 1, 1],
+                    [1, 1, 1, 1],
+                ]
+            ),
+            "response_mask": torch.tensor(
+                [
+                    [1, 0],
+                    [1, 0],
+                    [1, 0],
+                    [0, 0],
+                ]
+            ),
+            "values": torch.zeros((4, 2)),
+        }
+        self.batch.non_tensor_batch = {
+            "trajectory_id": np.array(["traj_a", "traj_a", "traj_b", "pad_traj"], dtype=object),
+            "trajectory_reward_score": np.array([0.2, 0.2, 0.8, 9.9], dtype=object),
+        }
+
+        metrics = compute_data_metrics(self.batch, use_critic=True)
+
+        self.assertAlmostEqual(metrics["critic/score/mean"], 0.5)
+        self.assertAlmostEqual(metrics["critic/score/min"], 0.2)
+        self.assertAlmostEqual(metrics["critic/score/max"], 0.8)
+        self.assertAlmostEqual(metrics["critic/rewards/mean"], 0.55)
+        self.assertAlmostEqual(metrics["critic/rewards/min"], 0.2)
+        self.assertAlmostEqual(metrics["critic/rewards/max"], 0.9)
 
 
 class TestComputeTimingMetrics(unittest.TestCase):

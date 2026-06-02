@@ -72,6 +72,18 @@ class WorkerHelper:
         return self._get_node_ip().strip("[]"), str(self._get_free_port())
 
 
+def _map_visible_device_to_local_rank(accelerator_id: str, visible_devices: str | None) -> str:
+    """Map a physical Ray accelerator id into the local CUDA ordinal when needed."""
+
+    if not visible_devices:
+        return str(accelerator_id)
+    visible = [item.strip() for item in visible_devices.split(",") if item.strip()]
+    accelerator = str(accelerator_id)
+    if accelerator in visible:
+        return str(visible.index(accelerator))
+    return accelerator
+
+
 # we assume that in each WorkerGroup, there is a Master Worker
 class Worker(WorkerHelper):
     """A distributed worker that handles initialization and configuration for distributed training.
@@ -276,8 +288,9 @@ class Worker(WorkerHelper):
             # RAY_EXPERIMENTAL_NOSET_*_VISIBLE_DEVICES is set,
             # so we need to set local rank when the flag is set.
             device_name = "NPU" if is_npu_available else "GPU"
-            local_rank = ray.get_runtime_context().get_accelerator_ids()[device_name][0]
-            os.environ["LOCAL_RANK"] = local_rank
+            accelerator_id = ray.get_runtime_context().get_accelerator_ids()[device_name][0]
+            local_rank = _map_visible_device_to_local_rank(accelerator_id, cuda_val)
+            os.environ["LOCAL_RANK"] = str(local_rank)
             get_torch_device().set_device(int(local_rank))
 
     def _configure_with_store(self, store: dict):

@@ -374,6 +374,44 @@ def chunk_tensordict(td: TensorDict, chunks: int) -> list[TensorDict]:
     return tds
 
 
+def _is_declared_ragged_dim(tensor: torch.Tensor, ragged_idx: int) -> bool:
+    if ragged_idx >= tensor.dim():
+        return False
+    return str(tensor.shape[ragged_idx]).startswith("j")
+
+
+def _index_select_nested_tensor(tensor: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
+    """Select rows from a jagged NestedTensor.
+
+    PyTorch can fail on ``unbind`` for 3D jagged tensors whose logical ragged
+    dimension is not the first sample dimension, such as Qwen-VL mRoPE
+    ``position_ids`` shaped like ``[B, 4, seq_len]``.
+    """
+    try:
+        tensor_lst = tensor.unbind()
+        selected_tensors = [tensor_lst[idx] for idx in indices]
+    except RuntimeError:
+        ragged_idx = getattr(tensor, "_ragged_idx", tensor.dim() - 1)
+        cat_dim = ragged_idx - 1
+        padded = tensor.to_padded_tensor(0)
+        indices_list = indices.detach().cpu().tolist()
+        lengths = tensor.offsets().diff().detach().cpu().tolist()
+        use_offsets = _is_declared_ragged_dim(tensor, ragged_idx)
+
+        selected_tensors = []
+        for idx in indices_list:
+            sample = padded[idx]
+            if use_offsets:
+                slices = [slice(None)] * sample.dim()
+                slices[cat_dim] = slice(0, lengths[idx])
+                sample = sample[tuple(slices)]
+            selected_tensors.append(sample)
+
+    return nested_tensor_from_tensor_list(
+        selected_tensors, ragged_idx=getattr(tensor, "_ragged_idx", tensor.dim() - 1)
+    )
+
+
 def get_tensordict(tensor_dict: dict[str, torch.Tensor | list], non_tensor_dict: dict = None) -> TensorDict:
     """Create a TensorDict from tensors and non-tensor data.
 
@@ -449,7 +487,7 @@ def get_tensordict(tensor_dict: dict[str, torch.Tensor | list], non_tensor_dict:
         batch_size = [batch_size]
 
     for key, val in non_tensor_dict.items():
-        assert key not in tensor_dict
+        assert key not in tensor_dict, f"non_tensor_dict key {key!r} conflicts with tensor_dict keys"
         tensor_dict[key] = NonTensorData(val)
 
     return TensorDict(source=tensor_dict, batch_size=batch_size)
@@ -492,11 +530,7 @@ def index_select_tensor_dict(batch: TensorDict, indices: torch.Tensor | list[int
             if isinstance(tensor, torch.Tensor) and not tensor.is_nested:
                 data_dict[key] = tensor[indices]
             elif isinstance(tensor, torch.Tensor) and tensor.is_nested:
-                tensor_lst = tensor.unbind()  # for performance
-                selected_tensors = [tensor_lst[idx] for idx in indices]
-                data_dict[key] = nested_tensor_from_tensor_list(
-                    selected_tensors, ragged_idx=getattr(tensor, "_ragged_idx", tensor.dim() - 1)
-                )
+                data_dict[key] = _index_select_nested_tensor(tensor, indices)
             else:
                 # This handles NonTensorStack (indexable by batch dim) and NonTensorData (scalar metadata).
                 if tensor.shape:

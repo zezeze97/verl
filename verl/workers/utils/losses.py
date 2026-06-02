@@ -66,6 +66,8 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
     config.global_batch_info["batch_num_tokens"] = data["batch_num_tokens"]
     config.global_batch_info["global_batch_size"] = data["global_batch_size"]
     config.global_batch_info["loss_scale_factor"] = config.loss_scale_factor
+    config.global_batch_info["trajectory_loss_step_weight"] = None
+    config.global_batch_info["global_trajectory_count"] = None
 
     # assumes that if any of the global batch info is set, the policy_loss_fn will
     # normalize using dp_size/global_bsz/global_token; in this case, metric aggregation should be SUM
@@ -75,6 +77,7 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
         or data["batch_num_tokens"] is not None
         or data["global_batch_size"] is not None
         or config.loss_scale_factor is not None
+        or config.loss_agg_mode == "trajectory-mean-token-mean"
     ):
         metric_aggregation = AggregationType.SUM
     else:
@@ -83,7 +86,18 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
     metrics = {}
 
     # select fields and convert to padded tensor
+    loss_agg_mode = config.loss_agg_mode
     fields = ["response_mask", "old_log_probs", "advantages"]
+    global_trajectory_count = None
+    if loss_agg_mode == "trajectory-mean-token-mean":
+        if "trajectory_loss_step_weight" not in data:
+            raise ValueError(
+                "trajectory-mean-token-mean requires trajectory_loss_step_weight in actor training data"
+            )
+        fields.append("trajectory_loss_step_weight")
+        global_trajectory_count = tu.get_non_tensor_data(data, "global_trajectory_count", None)
+        if global_trajectory_count is None:
+            raise ValueError("trajectory-mean-token-mean requires global_trajectory_count in actor training data")
     if "rollout_is_weights" in data:
         fields.append("rollout_is_weights")
     if "ref_log_prob" in data:
@@ -96,7 +110,9 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
     advantages = data["advantages"]
     rollout_is_weights = data.get("rollout_is_weights", None)
 
-    loss_agg_mode = config.loss_agg_mode
+    if loss_agg_mode == "trajectory-mean-token-mean":
+        config.global_batch_info["trajectory_loss_step_weight"] = data["trajectory_loss_step_weight"]
+        config.global_batch_info["global_trajectory_count"] = global_trajectory_count
 
     loss_mode = config.policy_loss.get("loss_mode", "vanilla")
 

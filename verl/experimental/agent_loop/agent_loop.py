@@ -71,7 +71,6 @@ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 DEFAULT_ROUTING_CACHE_SIZE = 10000
 
-
 class AgentLoopMetrics(BaseModel):
     """Agent loop performance metrics."""
 
@@ -485,12 +484,32 @@ class AgentLoopWorker:
                     self._run_agent_loop(sampling_params, trajectory_info[i], trace=trace_this_sample, **kwargs)
                 )
             )
-        outputs = await asyncio.gather(*tasks)
+        nested_outputs = await asyncio.gather(*tasks)
+        outputs = []
+        output_input_indices = []
+        for input_index, item in enumerate(nested_outputs):
+            if isinstance(item, list):
+                outputs.extend(item)
+                output_input_indices.extend([input_index] * len(item))
+            else:
+                outputs.append(item)
+                output_input_indices.append(input_index)
+        expanded_non_tensor_batch = self._expand_non_tensor_batch(batch.non_tensor_batch, output_input_indices)
 
         output = self._postprocess(
-            outputs, input_non_tensor_batch=batch.non_tensor_batch, validate=batch.meta_info.get("validate", False)
+            outputs, input_non_tensor_batch=expanded_non_tensor_batch, validate=batch.meta_info.get("validate", False)
         )
         return output
+
+    @staticmethod
+    def _expand_non_tensor_batch(non_tensor_batch: dict, indices: list[int]) -> dict:
+        expanded = {}
+        for key, value in non_tensor_batch.items():
+            try:
+                expanded[key] = np.asarray(value, dtype=object)[indices]
+            except Exception:
+                expanded[key] = np.array([value for _ in indices], dtype=object)
+        return expanded
 
     async def _run_agent_loop(
         self,
@@ -524,8 +543,19 @@ class AgentLoopWorker:
                 data_config=DictConfigWrap(self.config.data),
                 function_tools=FunctionToolListWrap(self.function_tools),
             )
-            output: AgentLoopOutput = await agent_loop.run(sampling_params, **kwargs)
-            return await self._agent_loop_postprocess(output, trajectory["validate"], **kwargs)
+            kwargs = dict(kwargs)
+            kwargs.setdefault("global_steps", trajectory.get("step"))
+            kwargs.setdefault("validate", trajectory.get("validate"))
+            kwargs.setdefault("trajectory_info", trajectory)
+            output: AgentLoopOutput | list[AgentLoopOutput] = await agent_loop.run(sampling_params, **kwargs)
+            postprocess_kwargs = dict(kwargs)
+            postprocess_kwargs.pop("validate", None)
+            if isinstance(output, list):
+                return [
+                    await self._agent_loop_postprocess(item, trajectory["validate"], **postprocess_kwargs)
+                    for item in output
+                ]
+            return await self._agent_loop_postprocess(output, trajectory["validate"], **postprocess_kwargs)
 
     async def _agent_loop_postprocess(self, output, validate, **kwargs) -> _InternalAgentLoopOutput:
         """Perform post-processing operations on the output of each individual agent loop."""
@@ -983,6 +1013,15 @@ class AgentLoopManager:
         Returns:
             DataProto: Output batch.
         """
+        if "index" in prompts.non_tensor_batch:
+            index = prompts.non_tensor_batch["index"]
+        else:
+            index = np.arange(len(prompts))
+        trajectory_info = await get_trajectory_info(
+            prompts.meta_info.get("global_steps", -1), index.tolist(), prompts.meta_info.get("validate", False)
+        )
+        prompts.non_tensor_batch["trajectory_info"] = np.array(trajectory_info, dtype=object)
+
         chunkes = prompts.chunk(len(self.agent_loop_workers))
         outputs = await asyncio.gather(
             *[

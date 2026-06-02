@@ -86,6 +86,75 @@ def _compute_response_info(batch: DataProto) -> dict[str, Any]:
     )
 
 
+def _coerce_float(value: Any) -> float:
+    if isinstance(value, torch.Tensor):
+        return float(value.detach().cpu().item())
+    if isinstance(value, np.generic):
+        return float(value.item())
+    return float(value)
+
+
+def _trajectory_level_scores(
+    batch: DataProto,
+    sequence_score: torch.Tensor,
+    non_aborted_mask: torch.Tensor,
+) -> torch.Tensor:
+    non_tensor_batch = getattr(batch, "non_tensor_batch", None)
+    if not non_tensor_batch or "trajectory_id" not in non_tensor_batch:
+        return sequence_score[non_aborted_mask]
+
+    trajectory_ids = non_tensor_batch["trajectory_id"]
+    trajectory_scores = non_tensor_batch.get("trajectory_reward_score")
+    keep_rows = non_aborted_mask.detach().cpu().tolist()
+    row_scores = sequence_score.detach().cpu().tolist()
+    unique_scores: list[float] = []
+    seen: set[str] = set()
+    for idx, keep in enumerate(keep_rows):
+        if not keep:
+            continue
+        trajectory_id = str(trajectory_ids[idx])
+        if trajectory_id in seen:
+            continue
+        seen.add(trajectory_id)
+        if trajectory_scores is not None:
+            unique_scores.append(_coerce_float(trajectory_scores[idx]))
+        else:
+            unique_scores.append(_coerce_float(row_scores[idx]))
+
+    return torch.tensor(unique_scores, dtype=sequence_score.dtype, device=sequence_score.device)
+
+
+def _trajectory_level_row_means(
+    batch: DataProto,
+    sequence_value: torch.Tensor,
+    non_aborted_mask: torch.Tensor,
+) -> torch.Tensor:
+    non_tensor_batch = getattr(batch, "non_tensor_batch", None)
+    if not non_tensor_batch or "trajectory_id" not in non_tensor_batch:
+        return sequence_value[non_aborted_mask]
+
+    trajectory_ids = non_tensor_batch["trajectory_id"]
+    keep_rows = non_aborted_mask.detach().cpu().tolist()
+    row_values = sequence_value.detach().cpu().tolist()
+    values_by_trajectory: dict[str, list[float]] = {}
+    trajectory_order: list[str] = []
+    for idx, keep in enumerate(keep_rows):
+        if not keep:
+            continue
+        trajectory_id = str(trajectory_ids[idx])
+        if trajectory_id not in values_by_trajectory:
+            values_by_trajectory[trajectory_id] = []
+            trajectory_order.append(trajectory_id)
+        values_by_trajectory[trajectory_id].append(_coerce_float(row_values[idx]))
+
+    trajectory_values = [
+        sum(values_by_trajectory[trajectory_id]) / len(values_by_trajectory[trajectory_id])
+        for trajectory_id in trajectory_order
+        if values_by_trajectory[trajectory_id]
+    ]
+    return torch.tensor(trajectory_values, dtype=sequence_value.dtype, device=sequence_value.device)
+
+
 def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> dict[str, Any]:
     """
     Computes various metrics from a batch of data for PPO training.
@@ -125,11 +194,17 @@ def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> dict[str,
     prompt_length = response_info["prompt_length"]
     response_length = response_info["response_length"]
 
-    aborted_mask = (response_length == 0).bool()
-    non_aborted_mask = ~aborted_mask
+    response_has_training_tokens = response_mask.sum(-1) > 0
+    # Some multi-output AgentLoop batches are padded by duplicating existing rows
+    # and zeroing response/reward masks. Their attention_mask still looks valid,
+    # so exclude them from sequence-level metrics while preserving true aborted
+    # rows whose response length is zero.
+    metric_sample_mask = response_has_training_tokens | (response_length == 0)
+    aborted_mask = metric_sample_mask & (response_length == 0).bool()
+    non_aborted_mask = metric_sample_mask & ~aborted_mask
 
-    non_aborted_sequence_score = sequence_score[non_aborted_mask]
-    non_aborted_sequence_reward = sequence_reward[non_aborted_mask]
+    non_aborted_sequence_score = _trajectory_level_scores(batch, sequence_score, non_aborted_mask)
+    non_aborted_sequence_reward = _trajectory_level_row_means(batch, sequence_reward, non_aborted_mask)
 
     if non_aborted_sequence_score.numel() > 0:
         score_mean = torch.mean(non_aborted_sequence_score).detach().item()
@@ -168,7 +243,10 @@ def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> dict[str,
 
     # Aborted samples and non-aborted response length statistics
     # response_length_non_aborted/*: statistics computed on non-aborted samples only
-    aborted_ratio = torch.mean(aborted_mask.float()).detach().item()
+    if metric_sample_mask.any():
+        aborted_ratio = torch.mean(aborted_mask[metric_sample_mask].float()).detach().item()
+    else:
+        aborted_ratio = float("nan")
 
     non_aborted_response_length = response_length[non_aborted_mask]
     if non_aborted_response_length.numel() > 0:
@@ -230,12 +308,22 @@ def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> dict[str,
         "critic/returns/min": returns_min,
         **critic_value_metrics,
         # response length
-        "response_length/mean": torch.mean(response_length).detach().item(),
-        "response_length/max": torch.max(response_length).detach().item(),
-        "response_length/min": torch.min(response_length).detach().item(),
-        "response_length/clip_ratio": torch.mean(torch.eq(response_length, max_response_length).float())
+        "response_length/mean": torch.mean(response_length[metric_sample_mask]).detach().item()
+        if metric_sample_mask.any()
+        else float("nan"),
+        "response_length/max": torch.max(response_length[metric_sample_mask]).detach().item()
+        if metric_sample_mask.any()
+        else float("nan"),
+        "response_length/min": torch.min(response_length[metric_sample_mask]).detach().item()
+        if metric_sample_mask.any()
+        else float("nan"),
+        "response_length/clip_ratio": torch.mean(
+            torch.eq(response_length[metric_sample_mask], max_response_length).float()
+        )
         .detach()
-        .item(),
+        .item()
+        if metric_sample_mask.any()
+        else float("nan"),
         # response length (non-aborted only)
         # These statistics exclude aborted samples to avoid skew from zeros
         "response_length_non_aborted/mean": non_aborted_response_length_mean,

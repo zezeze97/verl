@@ -1143,6 +1143,8 @@ def agg_loss(
     batch_num_tokens: Optional[int] = None,
     global_batch_size: Optional[int] = None,
     loss_scale_factor: Optional[int] = None,
+    trajectory_loss_step_weight: Optional[torch.Tensor] = None,
+    global_trajectory_count: Optional[int] = None,
 ):
     """
     Aggregate the loss across global batch to ensure the loss is invariant to fsdp/megatron parallelism.
@@ -1160,6 +1162,9 @@ def agg_loss(
         global_batch_size: global batch size
         loss_scale_factor: scale factor for "seq-mean-token-sum-norm" mode. If None, uses loss_mask.shape[-1].
             Set this to a constant value to ensure consistent normalization throughout training.
+        trajectory_loss_step_weight: per-row step weights for "trajectory-mean-token-mean".
+            For a trajectory split into k valid step rows, every row should receive 1/k.
+        global_trajectory_count: number of valid trajectories in the global actor update batch.
 
     Returns:
         loss: `a scalar torch.Tensor`
@@ -1193,6 +1198,23 @@ def agg_loss(
                 raise ValueError("global_batch_size is required when dp_size > 1")
             global_batch_size = seq_mask.sum()
         loss = verl_F.masked_sum(seq_losses, seq_mask) / global_batch_size * dp_size  # seq-mean
+    elif loss_agg_mode == "trajectory-mean-token-mean":
+        if trajectory_loss_step_weight is None:
+            raise ValueError("trajectory_loss_step_weight is required for trajectory-mean-token-mean")
+        if global_trajectory_count is None:
+            raise ValueError("global_trajectory_count is required for trajectory-mean-token-mean")
+        if isinstance(global_trajectory_count, torch.Tensor):
+            global_trajectory_count = int(global_trajectory_count.item())
+        else:
+            global_trajectory_count = int(global_trajectory_count)
+        if global_trajectory_count <= 0:
+            raise ValueError("global_trajectory_count must be positive for trajectory-mean-token-mean")
+        seq_token_count = torch.sum(loss_mask, dim=-1)
+        seq_losses = torch.sum(loss_mat * loss_mask, dim=-1) / (seq_token_count + 1e-8)
+        seq_mask = (seq_token_count > 0).float()
+        step_weight = trajectory_loss_step_weight.to(device=seq_losses.device, dtype=seq_losses.dtype)
+        weighted_loss = torch.sum(seq_losses * step_weight * seq_mask)
+        loss = weighted_loss / global_trajectory_count * dp_size
     else:
         raise ValueError(f"Invalid loss_agg_mode: {loss_agg_mode}")
 

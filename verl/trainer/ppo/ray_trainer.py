@@ -19,6 +19,7 @@ This trainer supports model-agonistic model initialization with huggingface
 """
 
 import json
+import math
 import os
 import uuid
 from collections import defaultdict
@@ -185,6 +186,21 @@ def compute_advantage(
     elif adv_estimator == AdvantageEstimator.GRPO:
         # Initialize the mask for GRPO calculation
         grpo_calculation_mask = data.batch["response_mask"]
+        if (
+            "trajectory_id" in data.non_tensor_batch
+            and "trajectory_group_uid" in data.non_tensor_batch
+            and "trajectory_reward_score" in data.non_tensor_batch
+        ):
+            advantages, returns = _compute_trajectory_broadcast_grpo_advantage(
+                trajectory_ids=data.non_tensor_batch["trajectory_id"],
+                group_ids=data.non_tensor_batch["trajectory_group_uid"],
+                trajectory_scores=data.non_tensor_batch["trajectory_reward_score"],
+                response_mask=grpo_calculation_mask,
+                norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
+            )
+            data.batch["advantages"] = advantages
+            data.batch["returns"] = returns
+            return data
 
         # Call compute_grpo_outcome_advantage with parameters matching its definition
         advantages, returns = core_algos.compute_grpo_outcome_advantage(
@@ -230,6 +246,56 @@ def compute_advantage(
         data.batch["advantages"] = advantages
         data.batch["returns"] = returns
     return data
+
+
+def _compute_trajectory_broadcast_grpo_advantage(
+    *,
+    trajectory_ids,
+    group_ids,
+    trajectory_scores,
+    response_mask: torch.Tensor,
+    norm_adv_by_std_in_grpo: bool = True,
+    epsilon: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute one GRPO advantage per trajectory, then broadcast it to step rows.
+    """
+    device = response_mask.device
+    traj_to_group = {}
+    traj_to_score = {}
+    row_traj_ids = [str(item) for item in trajectory_ids]
+    row_group_ids = [str(item) for item in group_ids]
+    row_scores = [
+        float(item.item() if hasattr(item, "item") else item)
+        for item in trajectory_scores
+    ]
+    for traj_id, group_id, score in zip(row_traj_ids, row_group_ids, row_scores, strict=False):
+        traj_to_group.setdefault(traj_id, group_id)
+        traj_to_score.setdefault(traj_id, score)
+
+    group_to_scores = defaultdict(list)
+    for traj_id, score in traj_to_score.items():
+        group_to_scores[traj_to_group[traj_id]].append(torch.tensor(score, device=device))
+
+    group_stats = {}
+    for group_id, scores in group_to_scores.items():
+        stacked = torch.stack(scores)
+        if len(scores) == 1:
+            group_stats[group_id] = (torch.tensor(0.0, device=device), torch.tensor(1.0, device=device))
+        else:
+            group_stats[group_id] = (torch.mean(stacked), torch.std(stacked))
+
+    traj_advantage = {}
+    for traj_id, score in traj_to_score.items():
+        mean, std = group_stats[traj_to_group[traj_id]]
+        score_tensor = torch.tensor(score, device=device)
+        if norm_adv_by_std_in_grpo:
+            traj_advantage[traj_id] = (score_tensor - mean) / (std + epsilon)
+        else:
+            traj_advantage[traj_id] = score_tensor - mean
+
+    row_advantages = torch.stack([traj_advantage[traj_id] for traj_id in row_traj_ids])
+    row_advantages = row_advantages.unsqueeze(-1) * response_mask
+    return row_advantages, row_advantages
 
 
 class RayPPOTrainer:
@@ -577,7 +643,15 @@ class RayPPOTrainer:
             output_texts = [self.tokenizer.decode(ids, skip_special_tokens=True) for ids in output_ids]
             sample_outputs.extend(output_texts)
 
-            test_batch = test_batch.union(test_output_gen_batch)
+            if len(test_batch) == len(test_output_gen_batch):
+                test_batch = test_batch.union(test_output_gen_batch)
+            else:
+                # Multi-output AgentLoops may expand one validation prompt into
+                # multiple per-step rows. AgentLoopWorker already expands
+                # non-tensor fields to match those output rows, so use the
+                # generated batch directly instead of unioning with the original
+                # prompt batch shape.
+                test_batch = test_output_gen_batch
             test_batch.meta_info["validate"] = True
 
             # Store original inputs
@@ -585,6 +659,17 @@ class RayPPOTrainer:
             # TODO: Can we keep special tokens except for padding tokens?
             input_texts = [self.tokenizer.decode(ids, skip_special_tokens=True) for ids in input_ids]
             sample_inputs.extend(input_texts)
+            if "uid" not in test_batch.non_tensor_batch:
+                if "trajectory_id" in test_batch.non_tensor_batch:
+                    test_batch.non_tensor_batch["uid"] = np.array(test_batch.non_tensor_batch["trajectory_id"], dtype=object)
+                elif "trajectory_group_uid" in test_batch.non_tensor_batch:
+                    test_batch.non_tensor_batch["uid"] = np.array(
+                        test_batch.non_tensor_batch["trajectory_group_uid"], dtype=object
+                    )
+                else:
+                    test_batch.non_tensor_batch["uid"] = np.array(
+                        [str(uuid.uuid4()) for _ in range(len(test_batch.batch))], dtype=object
+                    )
             sample_uids.extend(test_batch.non_tensor_batch["uid"])
 
             # evaluate using reward_function
@@ -1059,6 +1144,80 @@ class RayPPOTrainer:
             dp_rank_mapping = worker_group._dispatch_info[role]
         return max(dp_rank_mapping) + 1
 
+    def _pad_multi_output_agent_batch(self, batch: DataProto) -> DataProto:
+        """Pad per-step expanded AgentLoop batches to actor DP divisibility.
+
+        A real-device trajectory can expand into a variable number of per-step
+        training rows. Actor log-prob/update dispatch still requires batch
+        length to be divisible by the actor DP size, so pad by duplicating rows
+        and zeroing their training masks/reward tensors. Duplicated trajectory
+        ids are harmless for trajectory-level GRPO because unique trajectory ids
+        are used for group statistics and zero response masks remove loss.
+        """
+        if "trajectory_id" not in batch.non_tensor_batch:
+            return batch
+        if "temperature" not in batch.batch:
+            first_tensor = next(iter(batch.batch.values()))
+            temperature = float(self.config.actor_rollout_ref.rollout.temperature)
+            batch.batch["temperature"] = torch.full(
+                (len(batch),),
+                temperature,
+                dtype=torch.float32,
+                device=first_tensor.device,
+            )
+        # Keep temperature in the tensor batch once per-sample values exist.
+        # Otherwise DataProto.to_tensordict() sees both a tensor key and a
+        # meta_info key named "temperature" and aborts before old-log-prob/ref.
+        batch.meta_info.pop("temperature", None)
+        dp_size = self._get_dp_size(self.actor_rollout_wg, "actor")
+        ppo_mini_batch_size = int(self.config.actor_rollout_ref.actor.ppo_mini_batch_size)
+        rollout_n = int(self.config.actor_rollout_ref.rollout.n)
+        update_mini_batch_size = max(1, ppo_mini_batch_size * rollout_n)
+        size_divisor = math.lcm(max(1, dp_size), update_mini_batch_size)
+        if len(batch) % size_divisor == 0:
+            return batch
+
+        original_len = len(batch)
+        padded_batch, pad_size = pad_dataproto_to_divisor(batch, size_divisor)
+        if pad_size <= 0:
+            return padded_batch
+
+        for key in (
+            "response_mask",
+            "rm_scores",
+            "token_level_scores",
+            "token_level_rewards",
+            "advantages",
+            "returns",
+            "loss_mask",
+        ):
+            if key in padded_batch.batch:
+                padded_batch.batch[key][original_len:] = 0
+        padded_batch.meta_info["multi_output_agent_pad_size"] = pad_size
+        padded_batch.meta_info["multi_output_agent_original_len"] = original_len
+        print(
+            "Padded multi-output AgentLoop batch "
+            f"from {original_len} to {len(padded_batch)} rows for "
+            f"actor dp_size={dp_size}, update_mini_batch_size={update_mini_batch_size}; "
+            "padded rows have zero response/reward masks."
+        )
+        return padded_batch
+
+    def _drop_meta_info_conflicts(self, batch: DataProto, context: str) -> DataProto:
+        """Prefer per-row batch fields over global meta fields before TensorDict conversion."""
+        conflict_keys = sorted(
+            set(batch.meta_info.keys()) & (set(batch.batch.keys()) | set(batch.non_tensor_batch.keys()))
+        )
+        if not conflict_keys:
+            return batch
+        for key in conflict_keys:
+            batch.meta_info.pop(key, None)
+        print(
+            "Dropped DataProto meta_info keys that conflict with per-row batch fields "
+            f"before {context}: {conflict_keys}"
+        )
+        return batch
+
     def _balance_batch(self, batch: DataProto, metrics, logging_prefix="global_seqlen", keep_minibatch=False):
         """Reorder the data on single controller such that each dp rank gets similar total tokens.
 
@@ -1130,6 +1289,7 @@ class RayPPOTrainer:
         metrics.update(global_balance_stats)
 
     def _compute_values(self, batch: DataProto) -> DataProto:
+        batch = self._drop_meta_info_conflicts(batch, "_compute_values")
         batch_td = batch.to_tensordict()
         # step 2: convert from padding to nopadding
         batch_td = left_right_2_no_padding(batch_td)
@@ -1145,6 +1305,7 @@ class RayPPOTrainer:
 
     def _compute_ref_log_prob(self, batch: DataProto) -> DataProto:
         # step 1: convert dataproto to tensordict.
+        batch = self._drop_meta_info_conflicts(batch, "_compute_ref_log_prob")
         batch_td = batch.to_tensordict()
         # step 2: convert from padding to nopadding
         batch_td = left_right_2_no_padding(batch_td)
@@ -1170,6 +1331,7 @@ class RayPPOTrainer:
     def _compute_old_log_prob(self, batch: DataProto):
         # TODO: remove step 1, 2, 4 after we make the whole training tensordict and padding free
         # step 1: convert dataproto to tensordict.
+        batch = self._drop_meta_info_conflicts(batch, "_compute_old_log_prob")
         batch_td = batch.to_tensordict()
         # step 2: convert from padding to nopadding
         batch_td = left_right_2_no_padding(batch_td)
@@ -1208,8 +1370,15 @@ class RayPPOTrainer:
         rollout_config = self.config.actor_rollout_ref.rollout
         batch.meta_info["multi_turn"] = rollout_config.multi_turn.enable
         # TODO: Make "temperature" single source of truth from generation.
-        batch.meta_info["temperature"] = rollout_config.temperature
+        if "temperature" in batch.batch:
+            batch.meta_info.pop("temperature", None)
+        else:
+            batch.meta_info["temperature"] = rollout_config.temperature
+        global_trajectory_count = None
+        if self.config.actor_rollout_ref.actor.loss_agg_mode == "trajectory-mean-token-mean":
+            global_trajectory_count = self._attach_trajectory_loss_step_weights(batch)
         # update actor
+        batch = self._drop_meta_info_conflicts(batch, "_update_actor")
         batch_td = batch.to_tensordict()
         # step 2: convert from padding to no-padding
         batch_td = left_right_2_no_padding(batch_td)
@@ -1237,6 +1406,8 @@ class RayPPOTrainer:
             dataloader_kwargs={"shuffle": shuffle},
             compute_loss=True,
         )
+        if global_trajectory_count is not None:
+            tu.assign_non_tensor(batch_td, global_trajectory_count=global_trajectory_count)
         actor_output = self.actor_rollout_wg.update_actor(batch_td)
         actor_output = tu.get(actor_output, "metrics")
         actor_output = rename_dict(actor_output, "actor/")
@@ -1246,7 +1417,37 @@ class RayPPOTrainer:
 
         return actor_output
 
+    def _attach_trajectory_loss_step_weights(self, batch: DataProto) -> int:
+        """Attach per-row weights for trajectory-mean-token-mean loss aggregation."""
+        if "trajectory_id" not in batch.non_tensor_batch:
+            raise ValueError(
+                "actor.loss_agg_mode=trajectory-mean-token-mean requires trajectory_id in non_tensor_batch"
+            )
+        if "response_mask" not in batch.batch:
+            batch.batch["response_mask"] = compute_response_mask(batch)
+
+        response_mask = batch.batch["response_mask"]
+        valid_rows = (response_mask.sum(dim=-1) > 0).detach().cpu().tolist()
+        trajectory_ids = [str(item) for item in batch.non_tensor_batch["trajectory_id"]]
+
+        row_counts: dict[str, int] = defaultdict(int)
+        for trajectory_id, valid in zip(trajectory_ids, valid_rows, strict=False):
+            if valid:
+                row_counts[trajectory_id] += 1
+
+        weights = []
+        for trajectory_id, valid in zip(trajectory_ids, valid_rows, strict=False):
+            if valid and row_counts.get(trajectory_id, 0) > 0:
+                weights.append(1.0 / float(row_counts[trajectory_id]))
+            else:
+                weights.append(0.0)
+
+        device = response_mask.device
+        batch.batch["trajectory_loss_step_weight"] = torch.tensor(weights, dtype=torch.float32, device=device)
+        return len(row_counts)
+
     def _update_critic(self, batch: DataProto) -> DataProto:
+        batch = self._drop_meta_info_conflicts(batch, "_update_critic")
         batch_td = batch.to_tensordict()
         # step 2: convert from padding to no-padding
         batch_td = left_right_2_no_padding(batch_td)
@@ -1401,11 +1602,18 @@ class RayPPOTrainer:
 
                             del rm_scores, gen_baseline_batch, gen_baseline_output
                     # repeat to align with repeated responses in rollout
-                    batch = batch.repeat(repeat_times=self.config.actor_rollout_ref.rollout.n, interleave=True)
-                    batch = batch.union(gen_batch_output)
+                    repeated_batch = batch.repeat(repeat_times=self.config.actor_rollout_ref.rollout.n, interleave=True)
+                    if len(repeated_batch) == len(gen_batch_output):
+                        batch = repeated_batch.union(gen_batch_output)
+                    else:
+                        # Multi-output AgentLoops may expand one rollout trajectory into multiple
+                        # training rows (for example, one row per environment step). In that case
+                        # the generated output already carries the expanded non-tensor batch fields.
+                        batch = gen_batch_output
 
                     if "response_mask" not in batch.batch.keys():
                         batch.batch["response_mask"] = compute_response_mask(batch)
+                    batch = self._pad_multi_output_agent_batch(batch)
                     # Balance the number of valid tokens across DP ranks.
                     # NOTE: This usually changes the order of data in the `batch`,
                     # which won't affect the advantage calculation (since it's based on uid),
@@ -1451,11 +1659,18 @@ class RayPPOTrainer:
                             entropys = old_log_prob.batch["entropys"]
                             response_masks = batch.batch["response_mask"]
                             actor_config = self.config.actor_rollout_ref.actor
+                            agg_kwargs = {"loss_scale_factor": actor_config.loss_scale_factor}
+                            if actor_config.loss_agg_mode == "trajectory-mean-token-mean":
+                                global_trajectory_count = self._attach_trajectory_loss_step_weights(batch)
+                                agg_kwargs.update(
+                                    trajectory_loss_step_weight=batch.batch["trajectory_loss_step_weight"],
+                                    global_trajectory_count=global_trajectory_count,
+                                )
                             entropy_agg = agg_loss(
                                 loss_mat=entropys,
                                 loss_mask=response_masks,
                                 loss_agg_mode=actor_config.loss_agg_mode,
-                                loss_scale_factor=actor_config.loss_scale_factor,
+                                **agg_kwargs,
                             )
                             old_log_prob_metrics = {
                                 "actor/entropy": entropy_agg.detach().item(),

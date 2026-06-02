@@ -171,6 +171,16 @@ class TestActorConfig(unittest.TestCase):
     def test_actor_config_validation_exceptions(self):
         """Test that ActorConfig.__post_init__ raises appropriate validation exceptions."""
         optim = OptimizerConfig(lr=0.1)
+        config = ActorConfig(
+            strategy="fsdp",
+            loss_agg_mode="trajectory-mean-token-mean",
+            use_dynamic_bsz=True,
+            optim=optim,
+            ppo_micro_batch_size_per_gpu=4,
+            rollout_n=1,
+        )
+        self.assertEqual(config.loss_agg_mode, "trajectory-mean-token-mean")
+
         with self.assertRaises((ValueError, AssertionError)) as cm:
             ActorConfig(
                 strategy="fsdp",

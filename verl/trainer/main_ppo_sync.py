@@ -381,14 +381,14 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
             kwargs=kwargs,
         )
 
-        # TODO: Support output:list[AgentLoopOutput]
-        await self._compute_teacher_logprobs(
-            output,
-            prompt_ids=output.prompt_ids,
-            response_ids=output.response_ids,
-            validate=validate,
-            sample_kwargs=kwargs,
-        )
+        for step_output in outputs:
+            await self._compute_teacher_logprobs(
+                step_output,
+                prompt_ids=step_output.prompt_ids,
+                response_ids=step_output.response_ids,
+                validate=validate,
+                sample_kwargs=kwargs,
+            )
 
         if final_output.reward_score is not None:
             for output in outputs[:-1]:
