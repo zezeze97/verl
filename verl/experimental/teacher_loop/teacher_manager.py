@@ -114,8 +114,8 @@ class AsyncTeacherLLMServerManager:
             request_id=uuid4().hex,
             prompt_ids=sequence_ids,
             sampling_params=_get_teacher_sampling_params(teacher_model_config, self.distillation_loss_config),
-            image_data=multi_modal_data.get("images"),
-            video_data=multi_modal_data.get("videos"),
+            image_data=multi_modal_data.get("image"),
+            video_data=multi_modal_data.get("video"),
         )
         # Shapes: # S, (1 or K), where S is the response length, K is either 1 or topk depending on
         # the distillation loss settings.

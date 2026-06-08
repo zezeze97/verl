@@ -225,7 +225,7 @@ class AgentLoopBase(ABC):
             messages (list[dict]): Input messages.
 
         Returns:
-            dict: Multi-modal data with keys "images" and "videos".
+            dict: Multi-modal data with keys "image" and "video".
         """
         multi_modal_data = {}
         if self.processor is not None:
@@ -233,9 +233,9 @@ class AgentLoopBase(ABC):
                 messages, image_patch_size=self.processor.image_processor.patch_size, config=self.data_config
             )
             if images is not None:
-                multi_modal_data["images"] = images
+                multi_modal_data["image"] = images
             if videos is not None:
-                multi_modal_data["videos"] = videos
+                multi_modal_data["video"] = videos
 
         return multi_modal_data
 
@@ -713,8 +713,9 @@ class AgentLoopWorker:
         if self.processor is None:
             return multi_modal_inputs
 
-        images = output.multi_modal_data.get("images")
-        videos = output.multi_modal_data.get("videos")
+        multi_modal_data = output.multi_modal_data or {}
+        images = multi_modal_data.get("image")
+        videos = multi_modal_data.get("video")
         # split the videos and according metadatas
         if videos is not None:
             videos, video_metadatas = zip(*videos, strict=False)
