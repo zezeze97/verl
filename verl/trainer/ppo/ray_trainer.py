@@ -189,12 +189,11 @@ def compute_advantage(
         if (
             "trajectory_id" in data.non_tensor_batch
             and "trajectory_group_uid" in data.non_tensor_batch
-            and "trajectory_reward_score" in data.non_tensor_batch
+            and "row_reward_score" in data.non_tensor_batch
         ):
-            advantages, returns = _compute_trajectory_broadcast_grpo_advantage(
-                trajectory_ids=data.non_tensor_batch["trajectory_id"],
+            advantages, returns = _compute_step_row_grpo_advantage(
                 group_ids=data.non_tensor_batch["trajectory_group_uid"],
-                trajectory_scores=data.non_tensor_batch["trajectory_reward_score"],
+                row_scores=data.non_tensor_batch["row_reward_score"],
                 response_mask=grpo_calculation_mask,
                 norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
             )
@@ -248,52 +247,72 @@ def compute_advantage(
     return data
 
 
-def _compute_trajectory_broadcast_grpo_advantage(
+def _compute_step_row_grpo_advantage(
     *,
-    trajectory_ids,
     group_ids,
-    trajectory_scores,
+    row_scores,
     response_mask: torch.Tensor,
     norm_adv_by_std_in_grpo: bool = True,
     epsilon: float = 1e-6,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute one GRPO advantage per trajectory, then broadcast it to step rows.
-    """
+    """Compute GRPO advantage per step row without de-duplicating trajectories."""
     device = response_mask.device
-    traj_to_group = {}
-    traj_to_score = {}
-    row_traj_ids = [str(item) for item in trajectory_ids]
     row_group_ids = [str(item) for item in group_ids]
     row_scores = [
         float(item.item() if hasattr(item, "item") else item)
-        for item in trajectory_scores
+        for item in row_scores
     ]
-    for traj_id, group_id, score in zip(row_traj_ids, row_group_ids, row_scores, strict=False):
-        traj_to_group.setdefault(traj_id, group_id)
-        traj_to_score.setdefault(traj_id, score)
+    valid_rows = (response_mask.sum(dim=-1) > 0).detach().cpu().tolist()
 
     group_to_scores = defaultdict(list)
-    for traj_id, score in traj_to_score.items():
-        group_to_scores[traj_to_group[traj_id]].append(torch.tensor(score, device=device))
+    for group_id, score, valid in zip(row_group_ids, row_scores, valid_rows, strict=False):
+        if valid:
+            group_to_scores[group_id].append(torch.tensor(score, device=device))
 
     group_stats = {}
     for group_id, scores in group_to_scores.items():
         stacked = torch.stack(scores)
         if len(scores) == 1:
-            group_stats[group_id] = (torch.tensor(0.0, device=device), torch.tensor(1.0, device=device))
+            group_stats[group_id] = (stacked[0], torch.tensor(1.0, device=device))
         else:
             group_stats[group_id] = (torch.mean(stacked), torch.std(stacked))
 
-    traj_advantage = {}
-    for traj_id, score in traj_to_score.items():
-        mean, std = group_stats[traj_to_group[traj_id]]
+    advantages = []
+    for group_id, score, valid in zip(row_group_ids, row_scores, valid_rows, strict=False):
+        if not valid:
+            advantages.append(torch.tensor(0.0, device=device))
+            continue
+        mean, std = group_stats[group_id]
         score_tensor = torch.tensor(score, device=device)
         if norm_adv_by_std_in_grpo:
-            traj_advantage[traj_id] = (score_tensor - mean) / (std + epsilon)
+            advantages.append((score_tensor - mean) / (std + epsilon))
         else:
-            traj_advantage[traj_id] = score_tensor - mean
+            advantages.append(score_tensor - mean)
 
-    row_advantages = torch.stack([traj_advantage[traj_id] for traj_id in row_traj_ids])
+    row_advantages = torch.stack(advantages)
+    audit_path = os.environ.get("RDGRL_GRPO_ADV_AUDIT_PATH")
+    if audit_path:
+        try:
+            audit_record = {
+                "group_ids": row_group_ids,
+                "row_scores": row_scores,
+                "valid_rows": valid_rows,
+                "group_stats": {
+                    group_id: {
+                        "mean": float(mean.detach().cpu().item()),
+                        "std": float(std.detach().cpu().item()),
+                    }
+                    for group_id, (mean, std) in group_stats.items()
+                },
+                "row_advantages": [
+                    float(value.detach().cpu().item()) for value in row_advantages
+                ],
+                "norm_adv_by_std_in_grpo": bool(norm_adv_by_std_in_grpo),
+            }
+            with open(audit_path, "a", encoding="utf-8") as audit_file:
+                audit_file.write(json.dumps(audit_record, ensure_ascii=False) + "\n")
+        except Exception as exc:
+            print(f"Failed to write RDGRL_GRPO_ADV_AUDIT_PATH audit: {exc}", flush=True)
     row_advantages = row_advantages.unsqueeze(-1) * response_mask
     return row_advantages, row_advantages
 

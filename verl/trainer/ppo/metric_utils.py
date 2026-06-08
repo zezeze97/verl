@@ -94,34 +94,24 @@ def _coerce_float(value: Any) -> float:
     return float(value)
 
 
-def _trajectory_level_scores(
+def _row_reward_scores(
     batch: DataProto,
     sequence_score: torch.Tensor,
     non_aborted_mask: torch.Tensor,
 ) -> torch.Tensor:
     non_tensor_batch = getattr(batch, "non_tensor_batch", None)
-    if not non_tensor_batch or "trajectory_id" not in non_tensor_batch:
+    if not non_tensor_batch or "row_reward_score" not in non_tensor_batch:
         return sequence_score[non_aborted_mask]
 
-    trajectory_ids = non_tensor_batch["trajectory_id"]
-    trajectory_scores = non_tensor_batch.get("trajectory_reward_score")
+    row_scores = non_tensor_batch.get("row_reward_score")
     keep_rows = non_aborted_mask.detach().cpu().tolist()
-    row_scores = sequence_score.detach().cpu().tolist()
-    unique_scores: list[float] = []
-    seen: set[str] = set()
+    scores: list[float] = []
     for idx, keep in enumerate(keep_rows):
         if not keep:
             continue
-        trajectory_id = str(trajectory_ids[idx])
-        if trajectory_id in seen:
-            continue
-        seen.add(trajectory_id)
-        if trajectory_scores is not None:
-            unique_scores.append(_coerce_float(trajectory_scores[idx]))
-        else:
-            unique_scores.append(_coerce_float(row_scores[idx]))
+        scores.append(_coerce_float(row_scores[idx]))
 
-    return torch.tensor(unique_scores, dtype=sequence_score.dtype, device=sequence_score.device)
+    return torch.tensor(scores, dtype=sequence_score.dtype, device=sequence_score.device)
 
 
 def _trajectory_level_row_means(
@@ -129,30 +119,7 @@ def _trajectory_level_row_means(
     sequence_value: torch.Tensor,
     non_aborted_mask: torch.Tensor,
 ) -> torch.Tensor:
-    non_tensor_batch = getattr(batch, "non_tensor_batch", None)
-    if not non_tensor_batch or "trajectory_id" not in non_tensor_batch:
-        return sequence_value[non_aborted_mask]
-
-    trajectory_ids = non_tensor_batch["trajectory_id"]
-    keep_rows = non_aborted_mask.detach().cpu().tolist()
-    row_values = sequence_value.detach().cpu().tolist()
-    values_by_trajectory: dict[str, list[float]] = {}
-    trajectory_order: list[str] = []
-    for idx, keep in enumerate(keep_rows):
-        if not keep:
-            continue
-        trajectory_id = str(trajectory_ids[idx])
-        if trajectory_id not in values_by_trajectory:
-            values_by_trajectory[trajectory_id] = []
-            trajectory_order.append(trajectory_id)
-        values_by_trajectory[trajectory_id].append(_coerce_float(row_values[idx]))
-
-    trajectory_values = [
-        sum(values_by_trajectory[trajectory_id]) / len(values_by_trajectory[trajectory_id])
-        for trajectory_id in trajectory_order
-        if values_by_trajectory[trajectory_id]
-    ]
-    return torch.tensor(trajectory_values, dtype=sequence_value.dtype, device=sequence_value.device)
+    return sequence_value[non_aborted_mask]
 
 
 def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> dict[str, Any]:
@@ -203,7 +170,7 @@ def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> dict[str,
     aborted_mask = metric_sample_mask & (response_length == 0).bool()
     non_aborted_mask = metric_sample_mask & ~aborted_mask
 
-    non_aborted_sequence_score = _trajectory_level_scores(batch, sequence_score, non_aborted_mask)
+    non_aborted_sequence_score = _row_reward_scores(batch, sequence_score, non_aborted_mask)
     non_aborted_sequence_reward = _trajectory_level_row_means(batch, sequence_reward, non_aborted_mask)
 
     if non_aborted_sequence_score.numel() > 0:

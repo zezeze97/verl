@@ -369,7 +369,7 @@ class TestComputeDataMetrics(unittest.TestCase):
         self.assertAlmostEqual(metrics["critic/rewards/mean"], 2.5)
         self.assertAlmostEqual(metrics["critic/rewards/min"], 1.5)
 
-    def test_compute_data_metrics_uses_trajectory_level_score_for_multi_output_rows(self):
+    def test_compute_data_metrics_uses_step_row_scores_for_multi_output_rows(self):
         self.batch.batch = {
             "token_level_scores": torch.tensor([[0.2, 0.0], [0.2, 0.0], [0.8, 0.0], [0.0, 0.0]]),
             "token_level_rewards": torch.tensor([[0.1, 0.0], [0.3, 0.0], [0.9, 0.0], [0.0, 0.0]]),
@@ -397,16 +397,16 @@ class TestComputeDataMetrics(unittest.TestCase):
         }
         self.batch.non_tensor_batch = {
             "trajectory_id": np.array(["traj_a", "traj_a", "traj_b", "pad_traj"], dtype=object),
-            "trajectory_reward_score": np.array([0.2, 0.2, 0.8, 9.9], dtype=object),
+            "row_reward_score": np.array([0.2, 0.2, 0.8, 9.9], dtype=object),
         }
 
         metrics = compute_data_metrics(self.batch, use_critic=True)
 
-        self.assertAlmostEqual(metrics["critic/score/mean"], 0.5)
+        self.assertAlmostEqual(metrics["critic/score/mean"], 0.4)
         self.assertAlmostEqual(metrics["critic/score/min"], 0.2)
         self.assertAlmostEqual(metrics["critic/score/max"], 0.8)
-        self.assertAlmostEqual(metrics["critic/rewards/mean"], 0.55)
-        self.assertAlmostEqual(metrics["critic/rewards/min"], 0.2)
+        self.assertAlmostEqual(metrics["critic/rewards/mean"], (0.1 + 0.3 + 0.9) / 3)
+        self.assertAlmostEqual(metrics["critic/rewards/min"], 0.1)
         self.assertAlmostEqual(metrics["critic/rewards/max"], 0.9)
 
 
