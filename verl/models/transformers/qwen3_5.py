@@ -27,6 +27,12 @@ logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 
+def _visual_pooler_output(model, pixel_values: torch.Tensor, grid_thw: torch.Tensor) -> torch.Tensor:
+    if pixel_values.device.type == "npu" and pixel_values.is_floating_point() and not pixel_values.requires_grad:
+        pixel_values = pixel_values.detach().requires_grad_(True)
+    return model.visual(pixel_values, grid_thw=grid_thw).pooler_output
+
+
 def fast_pos_embed_interpolate(self, grid_thw):
     grid_thw_list = grid_thw.tolist()
     grid_ts = [row[0] for row in grid_thw_list]
@@ -104,7 +110,7 @@ def _get_input_embeds(
     inputs_embeds = model.get_input_embeddings()(input_ids)
     if pixel_values is not None:
         pixel_values = pixel_values.type(model.visual.dtype)
-        image_embeds = model.visual(pixel_values, grid_thw=image_grid_thw).pooler_output
+        image_embeds = _visual_pooler_output(model, pixel_values, image_grid_thw)
         n_image_tokens = (input_ids == model.config.image_token_id).sum().item()
         n_image_features = image_embeds.shape[0]
         if n_image_tokens != n_image_features:
@@ -122,7 +128,7 @@ def _get_input_embeds(
 
     if pixel_values_videos is not None:
         pixel_values_videos = pixel_values_videos.type(model.visual.dtype)
-        video_embeds = model.visual(pixel_values_videos, grid_thw=video_grid_thw).pooler_output
+        video_embeds = _visual_pooler_output(model, pixel_values_videos, video_grid_thw)
         n_video_tokens = (input_ids == model.config.video_token_id).sum().item()
         n_video_features = video_embeds.shape[0]
         if n_video_tokens != n_video_features:
@@ -143,7 +149,7 @@ def _get_input_embeds(
         patch_dim = config.in_channels * config.temporal_patch_size * config.patch_size**2
         pixel_values = torch.zeros((16, patch_dim), dtype=inputs_embeds.dtype, device=inputs_embeds.device)
         image_grid_thw = torch.tensor([[1, 4, 4]], dtype=torch.long, device=inputs_embeds.device)
-        image_embeds = model.visual(pixel_values, grid_thw=image_grid_thw).pooler_output
+        image_embeds = _visual_pooler_output(model, pixel_values, image_grid_thw)
         inputs_embeds = inputs_embeds + 0.0 * image_embeds.mean()
 
     if attention_mask is not None:

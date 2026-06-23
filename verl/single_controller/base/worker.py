@@ -248,6 +248,8 @@ class Worker(WorkerHelper):
         # Prevent use of clashing `{CUDA/HIP/ROCR}_VISIBLE_DEVICES``
         rocr_val = os.environ.get("ROCR_VISIBLE_DEVICES", None)
         hip_val = os.environ.get("HIP_VISIBLE_DEVICES", None)
+        visible_devices_keyword = get_visible_devices_keyword()
+        visible_devices_val = os.environ.get(visible_devices_keyword, None)
         cuda_val = os.environ.get("CUDA_VISIBLE_DEVICES", None)
         if hip_val:
             # Switch the use of HIP_VISIBLE_DEVICES to CUDA_VISIBLE_DEVICES for consistency.
@@ -289,7 +291,7 @@ class Worker(WorkerHelper):
             # so we need to set local rank when the flag is set.
             device_name = "NPU" if is_npu_available else "GPU"
             accelerator_id = ray.get_runtime_context().get_accelerator_ids()[device_name][0]
-            local_rank = _map_visible_device_to_local_rank(accelerator_id, cuda_val)
+            local_rank = _map_visible_device_to_local_rank(accelerator_id, visible_devices_val)
             os.environ["LOCAL_RANK"] = str(local_rank)
             get_torch_device().set_device(int(local_rank))
 
